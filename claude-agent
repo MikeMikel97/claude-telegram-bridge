@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# claude-agent — CLI для управления Claude Telegram Agents
+# Установка: sudo ln -sf /path/to/claude-agent /usr/local/bin/claude-agent
+
+set -e
+
+# Автоопределение корня проекта (где лежит этот скрипт)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG="$SCRIPT_DIR/bot_manager/agents.yaml"
+SERVICE="claude-agents"
+
+usage() {
+    echo "Claude Telegram Bridge — управление агентами"
+    echo ""
+    echo "Использование:"
+    echo "  claude-agent list                          — список агентов"
+    echo "  claude-agent add --name NAME --dir DIR --token TOKEN [--users ID1,ID2]"
+    echo "                                             — добавить агента"
+    echo "  claude-agent remove NAME                   — удалить агента"
+    echo "  claude-agent restart                       — перезапустить сервис"
+    echo "  claude-agent status                        — статус сервиса"
+    echo "  claude-agent logs [N]                      — последние N строк лога"
+    echo "  claude-agent start                         — запустить сервис"
+    echo "  claude-agent stop                          — остановить сервис"
+    echo ""
+}
+
+cmd_list() {
+    if [[ ! -f "$CONFIG" ]]; then
+        echo "Конфигурация не найдена: $CONFIG"
+        echo "Скопируйте agents.yaml.example → agents.yaml"
+        exit 1
+    fi
+    echo "Зарегистрированные агенты:"
+    echo "---"
+    python3 -c "
+import yaml
+with open('$CONFIG') as f:
+    cfg = yaml.safe_load(f)
+for a in cfg.get('agents', []):
+    print(f\"  {a['name']:20s} -> {a['directory']}\")
+    print(f\"    bot_token: {a['bot_token'][:20]}...\")
+    print(f\"    users: {a['allowed_users']}\")
+    print()
+" 2>/dev/null || echo "Ошибка чтения конфигурации"
+}
+
+cmd_add() {
+    local name="" dir="" token="" users=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --name) name="$2"; shift 2;;
+            --dir) dir="$2"; shift 2;;
+            --token) token="$2"; shift 2;;
+            --users) users="$2"; shift 2;;
+            *) shift;;
+        esac
+    done
+
+    if [[ -z "$name" || -z "$dir" || -z "$token" ]]; then
+        echo "Ошибка: обязательные параметры --name, --dir, --token"
+        echo "  --users — Telegram user ID (через запятую). Узнать: @userinfobot"
+        exit 1
+    fi
+
+    if [[ -z "$users" ]]; then
+        echo "Ошибка: укажите --users (ваш Telegram user ID)"
+        echo "  Узнать ID: отправьте /start боту @userinfobot в Telegram"
+        exit 1
+    fi
+
+    # Создаём директорию агента
+    mkdir -p "$dir"/{inbox,output,scripts}
+
+    # Создаём agents.yaml если не существует
+    if [[ ! -f "$CONFIG" ]]; then
+        cat > "$CONFIG" << YAMLEOF
+global:
+  anthropic_model: "claude-sonnet-4-6"
+  max_tokens: 16384
+  max_turns: 30
+  max_history_messages: 50
+  max_file_size_mb: 50
+  command_timeout: 300
+
+agents: []
+YAMLEOF
+    fi
+
+    python3 -c "
+import yaml
+
+with open('$CONFIG') as f:
+    cfg = yaml.safe_load(f)
+
+users_list = [int(u.strip()) for u in '$users'.split(',')]
+
+new_agent = {
+    'name': '$name',
+    'directory': '$dir',
+    'bot_token': '$token',
+    'allowed_users': users_list,
+}
+
+for a in cfg.get('agents', []):
+    if a['name'] == '$name':
+        print(f'Агент {a[\"name\"]} уже существует. Обновляю...')
+        cfg['agents'].remove(a)
+        break
+
+cfg.setdefault('agents', []).append(new_agent)
+
+with open('$CONFIG', 'w') as f:
+    yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
+
+print(f'Агент \"$name\" добавлен -> $dir')
+"
+
+    # Создаём CLAUDE.md если нет
+    if [[ ! -f "$dir/CLAUDE.md" ]]; then
+        cat > "$dir/CLAUDE.md" << 'MDEOF'
+## Роль
+Агент-помощник. Работает в своей рабочей директории.
+
+## Инструкции
+- Отвечай кратко и по делу
+- Результаты сохраняй в output/
+MDEOF
+        echo "Создан CLAUDE.md в $dir"
+    fi
+
+    echo "Перезапустите сервис: claude-agent restart"
+}
+
+cmd_remove() {
+    local name="$1"
+    if [[ -z "$name" ]]; then
+        echo "Укажите имя агента: claude-agent remove NAME"
+        exit 1
+    fi
+
+    python3 -c "
+import yaml
+
+with open('$CONFIG') as f:
+    cfg = yaml.safe_load(f)
+
+found = False
+for a in cfg.get('agents', []):
+    if a['name'] == '$name':
+        cfg['agents'].remove(a)
+        found = True
+        break
+
+if not found:
+    print(f'Агент \"$name\" не найден')
+    exit(1)
+
+with open('$CONFIG', 'w') as f:
+    yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
+
+print(f'Агент \"$name\" удалён из конфигурации')
+print('Директория агента НЕ удалена. Удалите вручную если нужно.')
+"
+    echo "Перезапустите сервис: claude-agent restart"
+}
+
+cmd_restart() {
+    sudo systemctl restart "$SERVICE"
+    echo "Сервис перезапущен"
+    sleep 1
+    sudo systemctl status "$SERVICE" --no-pager -l
+}
+
+cmd_status() {
+    sudo systemctl status "$SERVICE" --no-pager -l 2>/dev/null || echo "Сервис не запущен"
+}
+
+cmd_logs() {
+    local n="${1:-50}"
+    sudo journalctl -u "$SERVICE" --no-pager -n "$n"
+}
+
+cmd_start() {
+    sudo systemctl start "$SERVICE"
+    echo "Сервис запущен"
+}
+
+cmd_stop() {
+    sudo systemctl stop "$SERVICE"
+    echo "Сервис остановлен"
+}
+
+# --- Main ---
+case "${1:-}" in
+    list)    cmd_list;;
+    add)     shift; cmd_add "$@";;
+    remove)  shift; cmd_remove "$@";;
+    restart) cmd_restart;;
+    status)  cmd_status;;
+    logs)    shift; cmd_logs "$@";;
+    start)   cmd_start;;
+    stop)    cmd_stop;;
+    *)       usage;;
+esac

@@ -1,0 +1,17 @@
+[Unit]
+Description=Claude Agents Infra Checker
+After=network.target claude-agents.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/claude-telegram-bridge
+ExecStart=/opt/claude-telegram-bridge/venv/bin/python3 infra_checker.py
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+EnvironmentFile=/opt/claude-telegram-bridge/.env
+
+[Install]
+WantedBy=multi-user.target

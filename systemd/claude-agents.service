@@ -1,0 +1,17 @@
+[Unit]
+Description=Claude Telegram Agents
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/claude-telegram-bridge/bot_manager
+ExecStart=/opt/claude-telegram-bridge/venv/bin/python3 main.py
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+EnvironmentFile=/opt/claude-telegram-bridge/.env
+
+[Install]
+WantedBy=multi-user.target

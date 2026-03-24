@@ -1,0 +1,10 @@
+venv/
+__pycache__/
+*.pyc
+.env
+bot_manager/agents.yaml
+*.log
+*.log.old
+*.log.bak
+*.bak
+.DS_Store
