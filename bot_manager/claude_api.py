@@ -133,12 +133,88 @@ class ClaudeAPIAgent:
         logger.info(f"[{self.name}] История сброшена для user={user_id}")
 
     def _trim_history(self, history: list):
-        if len(history) > self.max_history:
-            trimmed = history[-self.max_history:]
-            if trimmed and trimmed[0].get("role") != "user":
-                trimmed = trimmed[1:]
-            history.clear()
-            history.extend(trimmed)
+        """Обрезает историю, сохраняя целостность пар tool_use/tool_result."""
+        if len(history) <= self.max_history:
+            return
+
+        trimmed = history[-self.max_history:]
+
+        # Убираем с начала пока не получим валидное состояние:
+        # 1. Первое сообщение должно быть role=user
+        # 2. Если user-сообщение содержит tool_result, значит
+        #    оно ссылается на assistant tool_use, который мы обрезали — удаляем
+        while trimmed:
+            first = trimmed[0]
+            if first.get("role") != "user":
+                trimmed.pop(0)
+                continue
+
+            # Проверяем, не содержит ли первое user-сообщение tool_result
+            content = first.get("content", "")
+            if isinstance(content, list) and any(
+                isinstance(block, dict) and block.get("type") == "tool_result"
+                for block in content
+            ):
+                # Это tool_result без парного tool_use — удаляем
+                trimmed.pop(0)
+                continue
+
+            break
+
+        history.clear()
+        history.extend(trimmed)
+
+    def _sanitize_history(self, history: list):
+        """Удаляет из истории сообщения с битыми tool_use/tool_result парами."""
+        # Собираем все tool_use_id из assistant-сообщений
+        tool_use_ids = set()
+        for msg in history:
+            if msg.get("role") != "assistant":
+                continue
+            content = msg.get("content", [])
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                block_type = None
+                if isinstance(block, dict):
+                    block_type = block.get("type")
+                elif hasattr(block, "type"):
+                    block_type = block.type
+                if block_type == "tool_use":
+                    bid = block.get("id") if isinstance(block, dict) else getattr(block, "id", None)
+                    if bid:
+                        tool_use_ids.add(bid)
+
+        # Ищем user-сообщения с tool_result, ссылающимися на несуществующий tool_use
+        to_remove = []
+        for i, msg in enumerate(history):
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content", "")
+            if not isinstance(content, list):
+                continue
+            has_orphan = False
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    if block.get("tool_use_id") not in tool_use_ids:
+                        has_orphan = True
+                        break
+            if has_orphan:
+                to_remove.append(i)
+                # Также удаляем предыдущее assistant-сообщение если оно есть
+                if i > 0 and history[i - 1].get("role") == "assistant":
+                    to_remove.append(i - 1)
+
+        if to_remove:
+            logger.warning(
+                f"[{self.name}] Удаляю {len(to_remove)} битых сообщений из истории"
+            )
+            for i in sorted(set(to_remove), reverse=True):
+                history.pop(i)
+
+            # После удаления проверяем что первое сообщение — user
+            while history and history[0].get("role") != "user":
+                history.pop(0)
 
     async def chat(
         self,
@@ -153,6 +229,7 @@ class ClaudeAPIAgent:
         history = self.get_history(user_id)
         history.append({"role": "user", "content": message})
         self._trim_history(history)
+        self._sanitize_history(history)
 
         system_prompt = self._build_system_prompt().replace(
             "{current_time}",
@@ -171,6 +248,25 @@ class ClaudeAPIAgent:
                     tools=self.tools,
                     messages=history,
                 )
+            except anthropic.BadRequestError as e:
+                logger.error(f"[{self.name}] Bad request, resetting history: {e}")
+                # История сломана — сбрасываем и пробуем с чистого листа
+                history.clear()
+                history.append({"role": "user", "content": message})
+                try:
+                    response = await self.client.messages.create(
+                        model=self.model,
+                        max_tokens=self.max_tokens,
+                        system=system_prompt,
+                        tools=self.tools,
+                        messages=history,
+                    )
+                except anthropic.APIError as retry_e:
+                    logger.error(f"[{self.name}] Retry also failed: {retry_e}")
+                    return {
+                        "text": f"Ошибка API: {retry_e.message}",
+                        "output_files": [],
+                    }
             except anthropic.APIError as e:
                 logger.error(f"[{self.name}] API error: {e}")
                 return {
